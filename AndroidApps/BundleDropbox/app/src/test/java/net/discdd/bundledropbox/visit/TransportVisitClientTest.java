@@ -123,7 +123,7 @@ public class TransportVisitClientTest {
         carrier.recency = successBlob(1_000);
         dropboxHoldsUpstream("up1", 300);
         dropboxHoldsUpstream("up2", 500);
-        ledger.recordForwarded("up1", CARRIER, 1); // already given to this carrier on an earlier visit
+        ledger.recordForwarded("up1", carrier.peerId, 1); // already given to this carrier on an earlier visit
         Path d1 = carrierHolds("d1", 100);
         Path d2 = carrierHolds("d2", 200);
         Path d3 = carrierHolds("d3", 300);
@@ -143,7 +143,7 @@ public class TransportVisitClientTest {
         // upload: only up2, byte-identical under its id; ledger updated after SUCCESS
         assertFalse(Files.exists(carrier.toServer.resolve("up1")));
         assertSameBytes(store.pathFor(Direction.UPSTREAM, "up2"), carrier.toServer.resolve("up2"));
-        assertTrue(ledger.wasForwardedTo("up2", CARRIER));
+        assertTrue(ledger.wasForwardedTo("up2", carrier.peerId));
         // download-all: everything held, named from bundle.id, byte-identical
         assertEquals(List.of("d1", "d2", "d3"), downstreamIds());
         assertSameBytes(d1, store.pathFor(Direction.DOWNSTREAM, "d1"));
@@ -181,7 +181,40 @@ public class TransportVisitClientTest {
         VisitResult r = visit();
 
         assertEquals(1, r.uploaded());
-        assertTrue(ledger.wasForwardedTo("up1", CARRIER));
+        assertTrue(ledger.wasForwardedTo("up1", carrier.peerId));
+    }
+
+    /**
+     * The ledger is keyed by the TLS key a carrier presents, not its advertised transportId: a look-alike advertising
+     * the real carrier's id takes the bundle under its own key, and the real carrier still gets it.
+     */
+    @Test(timeout = 60_000)
+    public void lookAlikeAdvertisingTheSameIdDoesNotMakeTheRealCarrierSkipped() throws Exception {
+        dropboxHoldsUpstream("up1", 100);
+        try (FakeCarrier lookAlike = new FakeCarrier(tmp.newFolder("lookAlike").toPath())) {
+            assertTrue(client.visit(InetAddress.getLoopbackAddress(), lookAlike.port, CARRIER, () -> true).ok());
+            assertEquals(List.of("up1"), lookAlike.uploadOrder);
+            assertTrue(ledger.wasForwardedTo("up1", lookAlike.peerId));
+        }
+
+        VisitResult r = visit(); // the real carrier, advertising the same CARRIER id
+
+        assertTrue(r.toString(), r.ok());
+        assertEquals(1, r.uploaded());
+        assertEquals(List.of("up1"), carrier.uploadOrder);
+        assertTrue(ledger.wasForwardedTo("up1", carrier.peerId));
+        assertFalse("the advertised id is never a ledger key", ledger.wasForwardedTo("up1", CARRIER));
+    }
+
+    /** The same carrier advertising a different id is still recognised by its TLS key: nothing is re-sent. */
+    @Test(timeout = 60_000)
+    public void sameKeyUnderAnotherAdvertisedIdIsNotResent() throws Exception {
+        dropboxHoldsUpstream("up1", 100);
+        InetAddress lo = InetAddress.getLoopbackAddress();
+
+        assertEquals(1, client.visit(lo, carrier.port, "advertised-A", () -> true).uploaded());
+        assertEquals(0, client.visit(lo, carrier.port, "advertised-B", () -> true).uploaded());
+        assertEquals(List.of("up1"), carrier.uploadOrder);
     }
 
     @Test(timeout = 60_000)
@@ -443,7 +476,7 @@ public class TransportVisitClientTest {
         assertTrue(r.carrierTrusted());
         assertEquals("a carrier's blob is never stored, however genuine", 0, realRecency.currentTimestamp());
         assertFalse(Files.exists(paths.recencyBlobFile));
-        assertTrue(realLedger.wasForwardedTo("realUp", CARRIER));
+        assertTrue(realLedger.wasForwardedTo("realUp", carrier.peerId));
         assertSameBytes(realStore.pathFor(Direction.UPSTREAM, "realUp"), carrier.toServer.resolve("realUp"));
         assertSameBytes(d1, realStore.pathFor(Direction.DOWNSTREAM, "d1"));
         assertEquals(0, realStore.stats().stagedBytes());

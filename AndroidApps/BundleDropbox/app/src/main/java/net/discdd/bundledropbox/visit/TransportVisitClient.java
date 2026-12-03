@@ -179,7 +179,7 @@ public final class TransportVisitClient {
     private volatile boolean cancelRequested;
     private volatile ManagedChannel activeChannel;
     /**
-     * Per carrier: the transport index the next download-all pass starts at. The carrier lists its files in
+     * Per carrier key ({@link Visit#carrierKey}): the transport index the next download-all pass starts at. The carrier lists its files in
      * {@code File.listFiles()} order, which is stable while its directory is unchanged, and every index costs a
      * fresh {@code psiExchange} (N modPows on the carrier). Always starting at 0 would replay the same prefix on
      * every visit and never reach the tail of a long listing within one dwell. In memory only: after a restart
@@ -187,7 +187,7 @@ public final class TransportVisitClient {
      */
     private final Map<String, Integer> nextDownloadIndex = new ConcurrentHashMap<>();
     /**
-     * Per carrier: the id of the dropbox's own bundle that carrier last acknowledged. The same id is not sent to
+     * Per carrier key ({@link Visit#carrierKey}): the id of the dropbox's own bundle that carrier last acknowledged. The same id is not sent to
      * the same carrier again: it would only overwrite an identical file there, and the server ignores a bundle
      * whose counter it already received. In memory only: after a restart the current bundle is sent once more.
      */
@@ -266,7 +266,8 @@ public final class TransportVisitClient {
      *
      * @param host      the carrier address (Wi-Fi Direct {@code groupOwnerAddress})
      * @param port      the carrier gRPC port, normally {@link #TRANSPORT_PORT}
-     * @param carrierId the carrier's DNS-SD {@code transportId}; the {@link ForwardLedger} key
+     * @param carrierId the carrier's advertised DNS-SD {@code transportId}, for logs and the result only: any
+     *                  device can advertise it, so the {@link ForwardLedger} is keyed by the TLS key instead
      * @param keepGoing polled between bundles; returning false ends the visit after the in-flight bundle
      *                  (wire it to {@code !gate.isClosing()})
      * @return what happened
@@ -380,6 +381,8 @@ public final class TransportVisitClient {
         private int psiExchanges;
         private int carrierBundleCount = -1;
         private long downloadAllMs;
+        private CarrierChannelFactory.CarrierChannel carrierChannel;
+        private String carrierKey;
 
         Visit(InetAddress host, int port, String carrierId, BooleanSupplier keepGoing, BooleanSupplier cancelled) {
             this.host = host;
@@ -425,7 +428,7 @@ public final class TransportVisitClient {
         }
 
         private void exchange() throws Exception {
-            CarrierChannelFactory.CarrierChannel carrierChannel = channelFactory.create(host, port);
+            carrierChannel = channelFactory.create(host, port);
             ManagedChannel channel = carrierChannel.channel();
             // Publish before checking the flag; cancel() sets the flag before reading the channel, so one of the
             // two always sees the other (both fields are volatile).
@@ -434,7 +437,7 @@ public final class TransportVisitClient {
                 checkCancelled();
                 var blocking = BundleExchangeServiceGrpc.newBlockingStub(channel);
                 var async = BundleExchangeServiceGrpc.newStub(channel);
-                fetchRecencyBlob(blocking, carrierChannel);
+                fetchRecencyBlob(blocking);
                 uploadOwnBundle(async);
                 uploadAll(async);
                 if (carrierTrusted) probeOwn(blocking);
@@ -487,8 +490,7 @@ public final class TransportVisitClient {
          * Recency Blob Design). A carrier that never synced answers with the default instance (status UNDEFINED);
          * that, and a failing RPC, are logged, not visit errors.
          */
-        private void fetchRecencyBlob(BundleExchangeServiceGrpc.BundleExchangeServiceBlockingStub blocking,
-                                      CarrierChannelFactory.CarrierChannel carrierChannel) {
+        private void fetchRecencyBlob(BundleExchangeServiceGrpc.BundleExchangeServiceBlockingStub blocking) {
             GetRecencyBlobResponse response;
             try {
                 response = blocking.withDeadlineAfter(options.shortDeadlineMs(), MILLISECONDS)
@@ -517,6 +519,21 @@ public final class TransportVisitClient {
                     response.getRecencyBlob().getBlobTimestamp() + " trusted=" + carrierTrusted +
                     " (checked only, never stored)");
             if (carrierTrusted) recordCarrier(response, carrierChannel.peerCertificate());
+        }
+
+        /**
+         * The key the ledger and the per-carrier maps use for this carrier: the peer ID of the TLS key it presented
+         * on this channel ({@code SecurityUtils.peerIdForTlsKey}). Only the holder of the private key can present
+         * it, while the advertised {@code transportId} is a public string any device can copy, so a look-alike can
+         * never make the dropbox skip a real carrier. Null until a TLS handshake ran on the channel (the first RPC
+         * does it); callers then neither skip nor record anything.
+         */
+        private String carrierKey() {
+            if (carrierKey == null && carrierChannel != null) {
+                X509Certificate cert = carrierChannel.peerCertificate();
+                if (cert != null) carrierKey = SecurityUtils.peerIdForTlsKey(cert.getPublicKey());
+            }
+            return carrierKey;
         }
 
         /**
@@ -558,9 +575,12 @@ public final class TransportVisitClient {
                 logger.log(WARNING, "control channel failed to prepare its bundle", e);
                 return;
             }
-            if (own == null || own.bundleId().equals(ownBundleAckedBy.get(carrierId))) return;
+            if (own == null) return;
+            String key = carrierKey();
+            if (key != null && own.bundleId().equals(ownBundleAckedBy.get(key))) return;
             if (uploadOne(async, own.bundleId(), own.path())) {
-                ownBundleAckedBy.put(carrierId, own.bundleId());
+                key = carrierKey(); // the upload's handshake may be the first
+                if (key != null) ownBundleAckedBy.put(key, own.bundleId());
                 controlUploaded++;
                 logger.log(INFO, "uploaded own control bundle " + own.bundleId() + " to " + carrierId);
             }
@@ -583,7 +603,8 @@ public final class TransportVisitClient {
             Collections.reverse(upstream); // list() is oldest first
             for (BundleRecord record : upstream) {
                 String bundleId = record.bundleId();
-                if (ledger.wasForwardedTo(bundleId, carrierId)) continue;
+                String key = carrierKey();
+                if (key != null && ledger.wasForwardedTo(bundleId, key)) continue;
                 checkContinue();
                 Path path = store.pathFor(Direction.UPSTREAM, bundleId);
                 if (path == null) continue; // removed by the operator since list()
@@ -596,7 +617,8 @@ public final class TransportVisitClient {
                     continue;
                 }
                 if (uploadOne(async, bundleId, path)) {
-                    ledger.recordForwarded(bundleId, carrierId, wallClock.getAsLong());
+                    key = carrierKey(); // the upload's handshake may be the first
+                    if (key != null) ledger.recordForwarded(bundleId, key, wallClock.getAsLong());
                     uploaded++;
                     logger.log(INFO, "uploaded " + bundleId + " to " + carrierId);
                 }
@@ -822,7 +844,8 @@ public final class TransportVisitClient {
                 boolean listingChanged = false;
                 int duplicatesInPass = 0;
                 Set<String> idsThisPass = new HashSet<>();
-                int start = n == 0 ? 0 : Math.floorMod(nextDownloadIndex.getOrDefault(carrierId, 0), n);
+                String key = carrierKey();
+                int start = n == 0 || key == null ? 0 : Math.floorMod(nextDownloadIndex.getOrDefault(key, 0), n);
                 if (start != 0) logger.log(INFO, "resuming downloads from " + carrierId + " at index " + start);
                 boolean controlOnly = false;
                 for (int k = 0; k < n; k++) {
@@ -862,7 +885,7 @@ public final class TransportVisitClient {
                         if (outcome.own) return;
                         continue; // no resume-index advance: the relayed bundle is fetched once space is freed
                     }
-                    nextDownloadIndex.put(carrierId, i + 1); // floorMod'd against the next listing size
+                    if (key != null) nextDownloadIndex.put(key, i + 1); // floorMod'd against the next listing size
                     if (outcome.listingChanged) listingChanged = true;
                     if (outcome.bundleId != null && !idsThisPass.add(outcome.bundleId)) duplicatesInPass++;
                 }

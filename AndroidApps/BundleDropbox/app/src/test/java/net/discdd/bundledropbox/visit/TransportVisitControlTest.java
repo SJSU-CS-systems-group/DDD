@@ -193,7 +193,7 @@ public class TransportVisitControlTest {
         assertEquals(1, r.controlUploaded());
         assertEquals(2, r.uploaded()); // relayed bundles only
         assertArrayEquals(Files.readAllBytes(own.path()), Files.readAllBytes(carrier.toServer.resolve("own1")));
-        assertFalse(ledger.wasForwardedTo("own1", CARRIER));
+        assertFalse(ledger.wasForwardedTo("own1", carrier.peerId));
         assertFalse(store.contains(Direction.UPSTREAM, "own1"));
     }
 

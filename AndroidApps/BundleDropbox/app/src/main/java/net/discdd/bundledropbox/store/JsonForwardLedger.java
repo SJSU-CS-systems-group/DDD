@@ -30,8 +30,10 @@ import java.util.logging.Logger;
  *
  * <p>File format (human-readable for debugging on the device):
  * <pre>
- * { "&lt;bundleId&gt;": { "&lt;carrierTransportId&gt;": &lt;forwardedAtMillis&gt;, ... }, ... }
+ * { "&lt;bundleId&gt;": { "&lt;carrierPeerId&gt;": &lt;forwardedAtMillis&gt;, ... }, ... }
  * </pre>
+ * A file from an older build keyed by advertised {@code transportId}s still loads; those keys match no carrier any
+ * more, so each held bundle is uploaded once more to each carrier, and the old keys go when their bundle is pruned.
  *
  * <p>Durability: every {@link #recordForwarded} rewrites the whole file with write-temp/fsync/rename
  * ({@link AtomicFiles#write}), so a crash leaves the previous or the new version. The file is small
