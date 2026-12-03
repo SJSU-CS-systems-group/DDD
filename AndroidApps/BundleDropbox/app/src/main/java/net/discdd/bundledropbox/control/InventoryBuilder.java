@@ -2,7 +2,6 @@ package net.discdd.bundledropbox.control;
 
 import net.discdd.bundledropbox.store.BundleRecord;
 import net.discdd.bundledropbox.store.Direction;
-import net.discdd.bundledropbox.store.FileDeliveryLog;
 import net.discdd.bundledropbox.store.RelayStore;
 import net.discdd.bundledropbox.store.StoreStats;
 import net.discdd.dropbox.control.BundleJarInfo;
@@ -16,31 +15,30 @@ import java.security.NoSuchAlgorithmException;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Objects;
-import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
 /**
- * Builds the dropbox's {@link InventoryReport}: a bounded page of relayed bundles it holds, how often each
- * pickup was served to clients, and the outcomes of plans the server has not seen yet (Modules/Control Contract).
+ * Builds the dropbox's {@link InventoryReport}: a bounded page of relayed bundles it holds and the outcomes of plans
+ * the server has not seen yet (Modules/Control Contract).
  *
  * <p>Sources:
  * <ul>
  *   <li>{@link RelayStore#list} for both directions (committed bundles only). The dropbox's own control bundles
  *       never enter the relay store, so they are never reported.</li>
- *   <li>{@link FileDeliveryLog} served events, aggregated per DOWNSTREAM id into {@code servedCount} and
- *       {@code lastServedAt}. They are advisory: the authoritative delivery evidence is the client's own ack,
- *       which reaches the server inside that client's next upstream bundle (Research/R6 §3.2).</li>
  *   <li>{@code clientKeyB64} for every bundle: the store's {@link BundleRecord#clientTag()}, which is the
  *       contract's {@link BundleJarInfo} fingerprint of the jar's plaintext {@code clientBase.pub}, computed once
  *       when the bundle is committed or indexed. The server records the same fingerprint per client, which lets it
  *       map an upstream id it never received to a client and decide SUPERSEDED.</li>
  *   <li>{@link ControlStateStore}: next {@code reportSeq}, {@code lastAppliedPlanSeq}, pending plan results.</li>
  * </ul>
+ *
+ * <p>{@code servedCount} and {@code lastServedAt} are always 0 and null. The server does not use them (it deletes a
+ * pickup on the client's own ack, Research/R6 §3.2), and since they are part of {@link #fingerprint}, every client
+ * download would otherwise look like an inventory change and send a new report and own bundle. The served events stay
+ * in the delivery log on the device for debugging.
  *
  * <p>Bounds: the codec rejects lists above {@link DropboxControl#MAX_ENTRIES_PER_LIST} and messages above
  * {@link DropboxControl#MAX_MESSAGE_BYTES}. Records are sorted by encrypted ID and paged from the persisted
@@ -88,15 +86,10 @@ public final class InventoryBuilder {
     }
 
     private final RelayStore store;
-    private final Supplier<List<FileDeliveryLog.Served>> servedEvents;
 
-    /**
-     * @param store        the relay store
-     * @param servedEvents all DOWNSTREAM "served to a client" events ({@code FileDeliveryLog::readAll})
-     */
-    public InventoryBuilder(RelayStore store, Supplier<List<FileDeliveryLog.Served>> servedEvents) {
+    /** @param store the relay store */
+    public InventoryBuilder(RelayStore store) {
         this.store = Objects.requireNonNull(store, "store");
-        this.servedEvents = Objects.requireNonNull(servedEvents, "servedEvents");
     }
 
     /**
@@ -118,17 +111,13 @@ public final class InventoryBuilder {
                                               state.hasPendingPage());
         StoreStats stats = store.stats();
 
-        Map<String, long[]> served = aggregateServed(); // id -> {count, last}
         List<InventoryReport.UpstreamEntry> up = new ArrayList<>(upRecords.size());
         for (BundleRecord r : upRecords) {
             up.add(new InventoryReport.UpstreamEntry(r.bundleId(), r.sizeBytes(), r.clientTag()));
         }
         List<InventoryReport.DownstreamEntry> down = new ArrayList<>(downRecords.size());
         for (BundleRecord r : downRecords) {
-            long[] s = served.get(r.bundleId());
-            down.add(new InventoryReport.DownstreamEntry(r.bundleId(), r.sizeBytes(),
-                                                         r.clientTag(),
-                                                         s == null ? 0 : s[0], s == null ? null : s[1]));
+            down.add(new InventoryReport.DownstreamEntry(r.bundleId(), r.sizeBytes(), r.clientTag(), 0, null));
         }
         List<InventoryReport.PlanResult> results = new ArrayList<>(state.pendingResults());
 
@@ -213,22 +202,5 @@ public final class InventoryBuilder {
         } catch (NoSuchAlgorithmException e) {
             throw new IllegalStateException("SHA-256 unavailable", e);
         }
-    }
-
-    private Map<String, long[]> aggregateServed() {
-        Map<String, long[]> out = new HashMap<>();
-        List<FileDeliveryLog.Served> events;
-        try {
-            events = servedEvents.get();
-        } catch (RuntimeException e) {
-            logger.log(Level.WARNING, "Could not read the delivery log; reporting servedCount 0", e);
-            return out;
-        }
-        for (FileDeliveryLog.Served s : events) {
-            long[] agg = out.computeIfAbsent(s.bundleId(), k -> new long[]{0, 0});
-            agg[0]++;
-            agg[1] = Math.max(agg[1], s.servedAtMillis());
-        }
-        return out;
     }
 }

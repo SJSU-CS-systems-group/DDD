@@ -631,8 +631,7 @@ public class DropboxControlEndpointTest {
     private final AtomicLong clock = new AtomicLong(1_000_000L);
 
     private DropboxControlManager manager(FileRelayStore store, Events events, AtomicInteger afterDeletions) {
-        return new DropboxControlManager(root, store, List::of,
-                                         afterDeletions::incrementAndGet, () -> 5_000_000L, events);
+        return new DropboxControlManager(root, store, afterDeletions::incrementAndGet, () -> 5_000_000L, events);
     }
 
     /** A realistic large inventory without writing twenty thousand jar files to the test filesystem. */
@@ -679,7 +678,7 @@ public class DropboxControlEndpointTest {
                                                                                     clock));
         Events events = new Events();
         AtomicLong visitTime = new AtomicLong(5_000_000L);
-        DropboxControlManager m = new DropboxControlManager(root, store, List::of, () -> {}, visitTime::get, events);
+        DropboxControlManager m = new DropboxControlManager(root, store, () -> {}, visitTime::get, events);
         assertTrue(m.open("built-in", keysA.identityPem, keysA.signedPrePem, keysA.ratchetPem));
 
         ControlChannel.OwnBundle first = m.ownBundleForVisit();
@@ -863,7 +862,7 @@ public class DropboxControlEndpointTest {
                                                          () -> now), ownSender);
         Events events = new Events();
         AtomicLong visitTime = new AtomicLong(5_000_000L);
-        DropboxControlManager m = new DropboxControlManager(root, store, List::of, () -> {}, visitTime::get, events,
+        DropboxControlManager m = new DropboxControlManager(root, store, () -> {}, visitTime::get, events,
                                                             recency, tls);
         assertTrue(m.open("built-in", keysA.identityPem, keysA.signedPrePem, keysA.ratchetPem));
         String clientId = m.status().endpointClientId();
@@ -935,7 +934,7 @@ public class DropboxControlEndpointTest {
                                          new ServerTrust(server.security.getIdentityPublicKey().getPublicKey(),
                                                          System::currentTimeMillis), "own");
         Events events = new Events();
-        DropboxControlManager m = new DropboxControlManager(root, store, List::of, () -> {}, () -> 5_000_000L,
+        DropboxControlManager m = new DropboxControlManager(root, store, () -> {}, () -> 5_000_000L,
                                                             events, recency, tls);
         assertTrue(m.open("built-in", keysA.identityPem, keysA.signedPrePem, keysA.ratchetPem));
         ControlChannel.OwnBundle own1 = m.ownBundleForVisit();

@@ -122,7 +122,7 @@ public final class DropboxExchangeService extends BundleExchangeServiceImpl {
     /**
      * @param store        relay store (UPSTREAM receives client uploads, DOWNSTREAM is served to clients)
      * @param recencyBlobs the dropbox's own server-issued recency blob
-     * @param deliveryLog  records DOWNSTREAM bundles streamed to clients (servedCount in inventory reports)
+     * @param deliveryLog  records DOWNSTREAM bundles streamed to clients (debugging on the device)
      * @param listener     status events; may be {@link RpcEventListener#NO_OP}
      * @param clock        monotonic clock for PSI session TTLs
      * @param wallClock    wall clock (epoch millis) for {@link DeliveryLog} timestamps
@@ -521,7 +521,7 @@ public final class DropboxExchangeService extends BundleExchangeServiceImpl {
     private void recordServed(String bundleId) {
         try {
             // "Served" is not proof of delivery: the client's ack travels inside its NEXT upstream bundle, which
-            // only the server reads. The count is reported as advisory servedCount in the inventory.
+            // only the server reads. The log is kept on the device for debugging and not sent to the server.
             deliveryLog.recordServed(bundleId, wallClock.getAsLong());
         } catch (RuntimeException e) {
             logger.log(Level.WARNING, "Could not record served bundle " + bundleId, e);

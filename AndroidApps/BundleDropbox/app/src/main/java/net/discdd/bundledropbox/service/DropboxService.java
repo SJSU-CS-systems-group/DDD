@@ -86,7 +86,7 @@ import java.util.logging.Logger;
  *  ServerKeys (meta/serverKeys/ if imported, else android-core R.raw.server_*) ─┬▶ ServerTrust ──▶ recency store
  *                                                                              └▶ DropboxControlManager
  *  DropboxControlManager (dataDir/ControlEndpoint: the dropbox's own DDD client endpoint) ──▶ TransportVisitClient
- *        inventory reports out / retention plans in ──▶ PlanExecutor ──▶ FileRelayStore.delete + ledger prune
+ *        inventory reports out / retention plans in ──▶ PlanExecutor ──▶ FileRelayStore.delete + ledger and log prune
  *        recency requests out (signed with the TLS key) / grants in ──▶ FileRecencyBlobStore.offer
  *            (kept only if signed by the trusted server and minted for the own sender id)
  *
@@ -176,6 +176,7 @@ public class DropboxService extends Service implements DropboxControls {
     private volatile FileRelayStore store;
     private volatile FileRecencyBlobStore recency;
     private volatile JsonForwardLedger ledger;
+    private volatile FileDeliveryLog deliveryLog;
     private volatile DropboxRpcServer rpcServer;
     private volatile TransportVisitClient visitClient;
     private volatile VisitCoordinator.Exchange visitExchange;
@@ -291,19 +292,24 @@ public class DropboxService extends Service implements DropboxControls {
                     new FileRecencyBlobStore(paths, new ServerTrust(keys.identityKey(), System::currentTimeMillis),
                                              id.ownSenderId());
             JsonForwardLedger forwardLedger = new JsonForwardLedger(paths);
-            FileDeliveryLog deliveryLog = new FileDeliveryLog(paths);
-            forwardLedger.pruneAgainst(relayStore); // forget ledger rows of bundles cleared while we were down
+            FileDeliveryLog servedLog = new FileDeliveryLog(paths);
+            // forget ledger rows of bundles cleared while we were down, and old served events of such bundles
+            forwardLedger.pruneAgainst(relayStore);
+            servedLog.pruneAgainst(relayStore, System.currentTimeMillis());
             store = relayStore;
             recency = recencyStore;
             ledger = forwardLedger;
+            deliveryLog = servedLog;
 
             // The dropbox's own client endpoint: inventory reports and recency requests out, server retention plans
-            // and recency grants in. A plan's deletions also drop the ledger rows of the deleted bundles.
+            // and recency grants in. A plan's deletions also drop the ledger rows of the deleted bundles, and their
+            // served events once those are 30 days old.
             DropboxControlManager ctl = new DropboxControlManager(controlEndpointRoot(this),
                                                                   relayStore,
-                                                                  deliveryLog::readAll,
                                                                   () -> {
                                                                       forwardLedger.pruneAgainst(relayStore);
+                                                                      servedLog.pruneAgainst(relayStore,
+                                                                                             System.currentTimeMillis());
                                                                       refreshStatus();
                                                                   },
                                                                   System::currentTimeMillis,
@@ -335,7 +341,7 @@ public class DropboxService extends Service implements DropboxControls {
             gate = cycle.gate();
             cycle.addListener(cycleListener);
 
-            rpcServer = new DropboxRpcServer(id.keys(), relayStore, recencyStore, deliveryLog, cycle.gate(), clock,
+            rpcServer = new DropboxRpcServer(id.keys(), relayStore, recencyStore, servedLog, cycle.gate(), clock,
                                              rpcListener);
             try {
                 rpcServer.start();
@@ -721,7 +727,7 @@ public class DropboxService extends Service implements DropboxControls {
 
         @Override
         public void onDownloadServed(String bundleId) {
-            // The DeliveryLog entry written alongside this feeds servedCount in the next inventory report.
+            // A DeliveryLog entry is written alongside this, for debugging on the device.
             logUi(UserLogType.EXCHANGE, Level.INFO, "Client picked up bundle " + shortId(bundleId));
         }
 
@@ -914,8 +920,8 @@ public class DropboxService extends Service implements DropboxControls {
     }
 
     /**
-     * Operator "clear": delete every committed bundle of one direction, then drop ledger rows of bundles
-     * that no longer exist. Staged (in-flight) files are untouched; they commit or abort on their own.
+     * Operator "clear": delete every committed bundle of one direction, then drop ledger rows of bundles that no longer
+     * exist, and their served events once those are 30 days old. Staged (in-flight) files are untouched; they commit or abort on their own.
      * A manual override: normally server retention plans free the storage ({@code control/PlanExecutor}).
      */
     private void clear(Direction d) {
@@ -926,6 +932,7 @@ public class DropboxService extends Service implements DropboxControls {
             n++;
         }
         ledger.pruneAgainst(store);
+        deliveryLog.pruneAgainst(store, System.currentTimeMillis());
         refreshStatus();
         logUi(UserLogType.EXCHANGE, Level.INFO, "Operator cleared " + n + " " +
                 (d == Direction.UPSTREAM ? "deposited (upstream)" : "pickup (downstream)") + " bundles");

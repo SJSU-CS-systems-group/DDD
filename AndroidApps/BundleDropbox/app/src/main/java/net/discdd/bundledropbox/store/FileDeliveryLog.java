@@ -18,6 +18,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Objects;
+import java.util.function.Predicate;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -26,20 +27,20 @@ import java.util.logging.Logger;
  * {@code {"bundleId":"...","servedAt":<epoch millis>}}, written each time a DOWNSTREAM bundle finished
  * streaming to a client ({@code psiDownloadBundle} or legacy {@code downloadBundle} completed).
  *
- * <p>Use: {@code servedCount} and {@code lastServedAt} in the dropbox's inventory reports
- * ({@code control/InventoryBuilder}), and debugging. It deletes nothing and is not proof of delivery: the
- * client might still discard the bundle (e.g. not its newest, Research/R2 §6); the server decides deletion
- * from the client's own ack.
+ * <p>Use: debugging on the device only. It is not sent to the server (inventory reports carry no served counts,
+ * {@code control/InventoryBuilder}) and is not proof of delivery: the client might still discard the bundle
+ * (e.g. not its newest, Research/R2 §6); the server decides deletion from the client's own ack.
  *
  * <p>JSON Lines rather than one JSON document so recording is a cheap append that never rewrites
  * history; a torn last line after a crash is skipped by {@link #readAll()}. Because a torn line has no
  * trailing newline, the next append first terminates it ({@link #needsLineBreak}); otherwise the new record
  * would be glued onto the torn one and both lines would be lost (Audit i4).
  *
- * <p>FUTURE: rotate or compact the file (drop events of bundles no longer held); it grows by about 100 bytes
- * per served bundle and is read in full for every inventory report.
+ * <p>Size: about 100 bytes per served bundle. {@link #pruneAgainst} drops an event once its bundle is no longer held
+ * (deleted by a retention plan or the operator) and the event is older than {@link #MAX_AGE_MS}, so the log covers the
+ * bundles still held plus the last 30 days of the rest.
  *
- * <p>Threading: appends are {@code synchronized}. I/O failures are logged, never thrown, so a full disk
+ * <p>Threading: appends and prunes are {@code synchronized}. I/O failures are logged, never thrown, so a full disk
  * cannot break the RPC that served the bundle. Pure Java, JVM-testable.
  */
 public final class FileDeliveryLog implements DeliveryLog {
@@ -47,6 +48,9 @@ public final class FileDeliveryLog implements DeliveryLog {
 
     /** File name inside {@link DropboxPaths#meta}. */
     public static final String FILE_NAME = "delivery-log.jsonl";
+
+    /** an event of a bundle no longer held is kept this long after it was served, for debugging */
+    public static final long MAX_AGE_MS = 30L * 24 * 60 * 60 * 1000;
 
     private static final Gson GSON = new Gson();
 
@@ -80,6 +84,52 @@ public final class FileDeliveryLog implements DeliveryLog {
         } catch (IOException e) {
             logger.log(Level.WARNING, "Could not append to delivery log " + file, e);
         }
+    }
+
+    /**
+     * Drops each event whose bundle no longer exists and that is older than {@link #MAX_AGE_MS} at {@code nowMillis}.
+     * An event the clock puts in the future is kept, so a wrong clock cannot empty the log. The file is rewritten
+     * only if an event was dropped, atomically ({@link AtomicFiles#write}), so a crash leaves the old or the new log;
+     * malformed lines are dropped with it. A failure is logged and the old log kept.
+     *
+     * @param bundleStillExists returns true for ids whose events are kept whatever their age
+     * @param nowMillis         wall-clock time the ages are measured at
+     * @return number of events removed (0 if the rewrite failed)
+     */
+    public synchronized int prune(Predicate<String> bundleStillExists, long nowMillis) {
+        List<Served> all = readAll();
+        StringBuilder kept = new StringBuilder();
+        int removed = 0;
+        for (Served served : all) {
+            if (nowMillis - served.servedAtMillis() > MAX_AGE_MS && !bundleStillExists.test(served.bundleId())) {
+                removed++;
+                continue;
+            }
+            JsonObject o = new JsonObject();
+            o.addProperty("bundleId", served.bundleId());
+            o.addProperty("servedAt", served.servedAtMillis());
+            kept.append(GSON.toJson(o)).append('\n');
+        }
+        if (removed == 0) return 0;
+        try {
+            AtomicFiles.write(file, kept.toString().getBytes(StandardCharsets.UTF_8));
+            return removed;
+        } catch (IOException e) {
+            logger.log(Level.WARNING, "Could not prune delivery log " + file, e);
+            return 0;
+        }
+    }
+
+    /**
+     * {@link #prune} keeping, whatever their age, the events of ids still committed in the store's
+     * {@link Direction#DOWNSTREAM} queue (the only direction served to clients).
+     *
+     * @param store     the relay store
+     * @param nowMillis wall-clock time the ages are measured at
+     * @return number of events removed
+     */
+    public int pruneAgainst(RelayStore store, long nowMillis) {
+        return prune(id -> store.contains(Direction.DOWNSTREAM, id), nowMillis);
     }
 
     /** @return true if {@code f} exists, is non-empty and does not end in a newline (a torn last line). */

@@ -2,7 +2,6 @@ package net.discdd.bundledropbox.control;
 
 import net.discdd.bundledropbox.store.BundleRecord;
 import net.discdd.bundledropbox.store.Direction;
-import net.discdd.bundledropbox.store.FileDeliveryLog;
 import net.discdd.bundledropbox.store.FileRelayStore;
 import net.discdd.bundledropbox.store.RelayStore;
 import net.discdd.bundledropbox.store.Staged;
@@ -25,7 +24,6 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.HashSet;
 import java.util.Set;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.junit.Assert.assertEquals;
@@ -36,7 +34,7 @@ import static org.junit.Assert.assertTrue;
 
 /**
  * JVM tests for {@link InventoryBuilder}: a full snapshot of the relay store with sizes, the contract's client key
- * fingerprints, delivery-log served counts, the control state's sequence numbers and pending plan results, a
+ * fingerprints, no served counts, the control state's sequence numbers and pending plan results, a
  * fingerprint that ignores {@code reportSeq}/{@code createdAt}, and trimming to the contract bounds.
  */
 public class InventoryBuilderTest {
@@ -44,7 +42,6 @@ public class InventoryBuilderTest {
     public TemporaryFolder tmp = new TemporaryFolder();
 
     private final AtomicLong clock = new AtomicLong(1_000_000L);
-    private final List<FileDeliveryLog.Served> served = new CopyOnWriteArrayList<>();
     private FileRelayStore store;
     private ControlStateStore state;
     private InventoryBuilder builder;
@@ -53,21 +50,17 @@ public class InventoryBuilderTest {
     public void setUp() throws IOException {
         store = ControlFixtures.newStore(tmp.newFolder("dropbox").toPath(), clock);
         state = new ControlStateStore(tmp.getRoot().toPath().resolve("state.json"));
-        builder = new InventoryBuilder(store, () -> served);
+        builder = new InventoryBuilder(store);
     }
 
     @Test
-    public void reportsEveryHeldBundleWithFingerprintsAndServedCounts() throws Exception {
+    public void reportsEveryHeldBundleWithFingerprintsAndNoServedCounts() throws Exception {
         ECPublicKey alice = Curve.generateKeyPair().getPublicKey();
         ECPublicKey bob = Curve.generateKeyPair().getPublicKey();
         BundleRecord u1 = ControlFixtures.commit(store, Direction.UPSTREAM, "u1", 100, alice);
         BundleRecord u2 = ControlFixtures.commit(store, Direction.UPSTREAM, "u2", 50, null); // no clientBase.pub
         BundleRecord d1 = ControlFixtures.commit(store, Direction.DOWNSTREAM, "d1", 300, bob);
         ControlFixtures.commit(store, Direction.DOWNSTREAM, "d2", 10, bob);
-        served.add(new FileDeliveryLog.Served("d1", 5_000));
-        served.add(new FileDeliveryLog.Served("d1", 7_000));
-        served.add(new FileDeliveryLog.Served("d1", 6_000));
-        served.add(new FileDeliveryLog.Served("deleted-long-ago", 1)); // not held: not reported
 
         InventoryReport r = builder.build(state.snapshot(), 123_456L).report();
 
@@ -87,8 +80,9 @@ public class InventoryBuilderTest {
 
         InventoryReport.DownstreamEntry de1 = r.getDownstream().get(0);
         assertEquals("d1", de1.getBundleId());
-        assertEquals(3, de1.getServedCount());
-        assertEquals(Long.valueOf(7_000), de1.getLastServedAt());
+        // the server does not use served counts, and a download must not look like an inventory change
+        assertEquals(0, de1.getServedCount());
+        assertNull(de1.getLastServedAt());
         assertEquals(BundleJarInfo.clientKeyFingerprint(bob.serialize()), de1.getClientKeyB64());
         InventoryReport.DownstreamEntry de2 = r.getDownstream().get(1);
         assertEquals(0, de2.getServedCount());
@@ -128,9 +122,6 @@ public class InventoryBuilderTest {
         assertEquals(2, b.report().getReportSeq());
         assertEquals(a.fingerprint(), b.fingerprint());
 
-        served.add(new FileDeliveryLog.Served("u1", 3)); // an UPSTREAM id: not a pickup, changes nothing
-        assertEquals(a.fingerprint(), builder.build(state.snapshot(), 5L).fingerprint());
-
         ControlFixtures.commit(store, Direction.DOWNSTREAM, "d1", 10, null);
         assertNotEquals(a.fingerprint(), builder.build(state.snapshot(), 5L).fingerprint());
     }
@@ -160,7 +151,7 @@ public class InventoryBuilderTest {
         int n = DropboxControl.MAX_ENTRIES_PER_LIST + 7;
         List<BundleRecord> many = new ArrayList<>(n);
         for (int i = 0; i < n; i++) many.add(new BundleRecord("u" + i, Direction.UPSTREAM, 1, i));
-        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many), List::of);
+        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many));
 
         InventoryBuilder.Draft d = big.build(state.snapshot(), 1L);
 
@@ -176,7 +167,7 @@ public class InventoryBuilderTest {
         for (int i = 0; i < n; i++) {
             many.add(new BundleRecord(String.format("u%05d", i), Direction.UPSTREAM, 1, i));
         }
-        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many), List::of);
+        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many));
 
         InventoryBuilder.Draft first = big.build(state.snapshot(), 1L);
         assertEquals("u00000", first.report().getUpstream().get(0).getBundleId());
@@ -198,7 +189,7 @@ public class InventoryBuilderTest {
         for (int i = 0; i < n; i++) {
             many.add(new BundleRecord(String.format("u%05d", i), Direction.UPSTREAM, 1, i));
         }
-        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many), List::of);
+        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(many));
         InventoryBuilder.Draft first = big.build(state.snapshot(), 1);
         state.recordInventoryQueued(first, 1);
         many.remove(100);
@@ -227,7 +218,7 @@ public class InventoryBuilderTest {
             up.add(new BundleRecord("u" + suffix, Direction.UPSTREAM, 1, i));
             down.add(new BundleRecord("d" + suffix, Direction.DOWNSTREAM, 1, i));
         }
-        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(up, down), List::of);
+        InventoryBuilder big = new InventoryBuilder(new ListOnlyStore(up, down));
         Set<String> seenUp = new HashSet<>();
         Set<String> seenDown = new HashSet<>();
         for (int visit = 1; visit <= 8 && (seenUp.size() < n || seenDown.size() < n); visit++) {

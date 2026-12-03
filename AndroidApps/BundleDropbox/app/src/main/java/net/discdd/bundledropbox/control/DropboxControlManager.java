@@ -3,7 +3,6 @@ package net.discdd.bundledropbox.control;
 import net.discdd.bundledropbox.status.ControlStatus;
 import net.discdd.bundledropbox.store.BundleRecord;
 import net.discdd.bundledropbox.store.Direction;
-import net.discdd.bundledropbox.store.FileDeliveryLog;
 import net.discdd.bundledropbox.store.RecencyBlobStore;
 import net.discdd.bundledropbox.store.RelayStore;
 import net.discdd.bundledropbox.visit.ControlChannel;
@@ -18,7 +17,6 @@ import java.security.KeyPair;
 import java.util.List;
 import java.util.Objects;
 import java.util.function.LongSupplier;
-import java.util.function.Supplier;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -108,34 +106,31 @@ public final class DropboxControlManager implements ControlChannel {
     /**
      * Storage management only: no recency requests are sent and received grants are dropped (tests).
      *
-     * @see #DropboxControlManager(Path, RelayStore, Supplier, Runnable, LongSupplier, Listener, RecencyBlobStore,
-     *      KeyPair)
+     * @see #DropboxControlManager(Path, RelayStore, Runnable, LongSupplier, Listener, RecencyBlobStore, KeyPair)
      */
-    public DropboxControlManager(Path root, RelayStore store, Supplier<List<FileDeliveryLog.Served>> servedEvents,
-                                 Runnable afterDeletions, LongSupplier wallClock, Listener listener) {
-        this(root, store, servedEvents, afterDeletions, wallClock, listener, null, null);
+    public DropboxControlManager(Path root, RelayStore store, Runnable afterDeletions, LongSupplier wallClock,
+                                 Listener listener) {
+        this(root, store, afterDeletions, wallClock, listener, null, null);
     }
 
     /**
      * @param root           endpoint root ({@code getDataDir()/ControlEndpoint})
      * @param store          the relay store (inventory source, deletion target)
-     * @param servedEvents   delivery-log events ({@code FileDeliveryLog::readAll})
-     * @param afterDeletions run after a plan deleted bundles (prune the forward ledger)
+     * @param afterDeletions run after a plan deleted bundles (prune the forward ledger and the delivery log)
      * @param wallClock      epoch millis
      * @param listener       service reactions
      * @param recency        where granted blobs are offered (it verifies them), or {@code null} for none
      * @param tlsKeyPair     the dropbox TLS EC key pair (the one its gRPC certificate presents) that requests are
      *                       signed with, or {@code null} to send no requests
      */
-    public DropboxControlManager(Path root, RelayStore store, Supplier<List<FileDeliveryLog.Served>> servedEvents,
-                                 Runnable afterDeletions, LongSupplier wallClock, Listener listener,
-                                 RecencyBlobStore recency, KeyPair tlsKeyPair) {
+    public DropboxControlManager(Path root, RelayStore store, Runnable afterDeletions, LongSupplier wallClock,
+                                 Listener listener, RecencyBlobStore recency, KeyPair tlsKeyPair) {
         this.root = Objects.requireNonNull(root, "root");
         this.store = Objects.requireNonNull(store, "store");
         this.afterDeletions = Objects.requireNonNull(afterDeletions, "afterDeletions");
         this.wallClock = Objects.requireNonNull(wallClock, "wallClock");
         this.listener = Objects.requireNonNull(listener, "listener");
-        this.inventory = new InventoryBuilder(store, servedEvents);
+        this.inventory = new InventoryBuilder(store);
         this.recency = recency;
         this.tlsKeyPair = tlsKeyPair;
     }
